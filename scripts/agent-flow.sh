@@ -58,11 +58,7 @@ case ${1:-} in
     [[ $(git rev-parse HEAD) != $(git rev-parse FETCH_HEAD) ]]
     git push -u origin "$branch"
     sha=$(git rev-parse HEAD)
-    queue="$HOME/.local/state/agent-ready/$repo"
-    mkdir -p "$queue"
-    printf '%s %s\n' "$branch" "$sha" > "$queue/.$sha.tmp"
-    mv "$queue/.$sha.tmp" "$queue/$sha"
-    printf 'HANDOFF %s %s (compileall, diff --check)\n' "$branch" "$sha"
+    printf 'HANDOFF %s %s %s (compileall, diff --check)\n' "$repo" "$branch" "$sha"
     git diff --stat FETCH_HEAD HEAD
     ;;
   release)
@@ -70,5 +66,5 @@ case ${1:-} in
     export FLOW_REPO="$repo"
     exec python3 "$HOME/.local/share/agent-flow/agent-release.py" release "$2"
     ;;
-  *) echo 'Usage: agent-flow.sh start <slug> | finish <message> | release auto/<slug>' >&2; exit 2 ;;
+  *) echo 'Usage: agent-flow start <slug> | finish <message> | release auto/<slug>' >&2; exit 2 ;;
 esac
