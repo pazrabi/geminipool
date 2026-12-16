@@ -1,7 +1,7 @@
 (function () {
 "use strict";
 var KEY = "gemini-pool-token";
-var token = null, filter = "active", showAllPipes = false, showAllEvents = false, openTasks = {}, taskDetail = {}, quotaBusy = {}, quotaFresh = {}, data = null, timer = null, lastSig = "";
+var token = null, filter = "done", showHistory = false, openTasks = {}, taskDetail = {}, quotaBusy = {}, quotaFresh = {}, data = null, timer = null, lastSig = "";
 var modelLists = {}, modelLoading = {}, modelBusy = {}, modelErr = {}, clockOffset = 0, recovering = {}, cancelling = {}, addOpen = false, addErr = "";
 
 function store(v) { try { if (v === null) localStorage.removeItem(KEY); else localStorage.setItem(KEY, v); } catch (e) {} }
@@ -28,20 +28,31 @@ function linkified(text) {
 
 // agy /usage prints tab-separated rows: <model group> <limit name> <percent> <ISO reset time>.
 var LIMITS = { "Weekly Limit Remaining": "Неделя", "Five Hour Limit Remaining": "5 часов" };
-function quotaView(text) {
-  var rows = String(text || "").split("\n").map(function (l) { return l.split("\t"); })
-    .filter(function (r) { return r.length === 4 && /^\d+%$/.test(r[2].trim()) && !isNaN(Date.parse(r[3])); })
-    .filter(function (r) { return /^gemini/i.test(r[0]); });  // only Gemini limits are shown
+function quotaView(text, codex) {
+  var rows;
+  if (codex) {
+    try { rows = JSON.parse(text).rows; } catch (e) { return null; }
+    if (!Array.isArray(rows)) return null;
+  } else {
+    rows = String(text || "").split("\n").map(function (l) { return l.split("\t"); });
+  }
+  rows = rows.filter(function (r) {
+    return Array.isArray(r) && r.length === 4 && /^\d+%$/.test(String(r[2]).trim())
+      && (codex || !isNaN(Date.parse(r[3])));
+  });
   if (!rows.length) return null;
   var box = el("div", "quota");
   rows.forEach(function (r) {
     var pct = parseInt(r[2], 10), reset = Date.parse(r[3]) / 1000;
     var line = el("div", "qrow");
-    line.appendChild(el("span", "qname", LIMITS[r[1]] || r[1]));
+    var label = LIMITS[r[1]];
+    line.appendChild(el("span", "qname", label ? r[0] + " · " + label : r[1]));
     var bar = el("span", "bar"), fill = el("i", pct >= 50 ? "hi" : pct >= 20 ? "mid" : "lo");
     fill.style.width = pct + "%"; bar.appendChild(fill); line.appendChild(bar);
     line.appendChild(el("b", "", pct + "%"));
-    line.appendChild(el("span", "muted", "сброс " + dateTime(reset)));
+    var resetTime = el("span", "qreset muted", Number.isFinite(reset) ? dateTime(reset) : "—");
+    resetTime.title = Number.isFinite(reset) ? "Сброс " + dateTime(reset) : "Время сброса недоступно";
+    line.appendChild(resetTime);
     box.appendChild(line);
   });
   return box;
@@ -112,11 +123,6 @@ function stageLabel(t) {
   if (t.pipeline_id === t.id) return "конвейер";
   return t.stage === "review" ? "ревью" : t.stage === "rework" ? "доработка " + t.round : "";
 }
-var KIND = {
-  "quota limit": "Лимит", "account auth error": "Нет входа", "network error": "Сеть", "timeout": "Таймаут",
-  "agent_error": "Ошибка агента", "violation": "Нарушение правил", "push_error": "Ошибка пуша",
-  "internal": "Внутренняя ошибка", "quota_check_failed": "Проверка лимита", "disk_low": "Мало места на диске"
-};
 
 function accountState(a, now) {
   if (!a.enabled) return { cls: "s-idle", text: "Выключен" };
@@ -138,34 +144,40 @@ function renderCounters() {
 }
 
 function modelRow(a) {
-  var row = el("div", "row"), list = modelLists[a.id];
+  var row = el("div", "row"), entry = modelLists[a.id];
   row.appendChild(el("span", "muted", "Модель: "));
-  if (!list && !modelLoading[a.id]) loadModels(a.id);
-  var sel = el("select", ""), def = el("option", "", "по умолчанию (выбирает agy)");
+  if (a.logged_in && !modelLoading[a.id] && (!entry || Date.now() >= entry.expires)) loadModels(a.id);
+  var list = a.logged_in && entry ? entry.models : [];
+  var sel = el("select", ""), def = el("option", "", a.provider === "codex" ? "по умолчанию (выбирает Codex)" : "по умолчанию (выбирает agy)");
   def.value = ""; if (!a.model) def.selected = true; sel.appendChild(def);
   var seen = false;
-  (list || []).forEach(function (m) {
+  (list || []).filter(function (m) { return m.id !== "codex-default"; }).forEach(function (m) {
     var o = el("option", "", m.name); o.value = m.id; o.title = m.id;
     if (m.id === a.model) { o.selected = true; seen = true; }
     sel.appendChild(o);
   });
-  if (a.model && !seen) { var extra = el("option", "", a.model); extra.value = a.model; extra.selected = true; sel.appendChild(extra); }
-  sel.disabled = !!modelBusy[a.id];
+  if (a.model && !seen) {
+    var extra = el("option", "", a.model + (a.logged_in && entry && !entry.error ? " (недоступна)" : ""));
+    extra.value = a.model; extra.selected = true; extra.disabled = true; sel.appendChild(extra);
+  }
+  sel.disabled = !!modelBusy[a.id] || (!a.model && !list.length);
   sel.onchange = function () { setModel(a.id, sel.value); };
   row.appendChild(sel);
-  if (!list) row.appendChild(el("span", "muted", " загрузка списка…"));
-  if (modelErr[a.id]) row.appendChild(el("div", "err", modelErr[a.id]));
   return row;
 }
 
-function loadModels(id) {
+function loadModels(id, force) {
   modelLoading[id] = true;
-  api("/api/accounts/" + encodeURIComponent(id) + "/models").then(function (r) {
-    modelLists[id] = !r.ok ? [] : r.text.split("\n").map(function (l) { return l.split("\t"); })
-      .filter(function (p) { return p.length === 2 && p[0].trim(); })
-      .map(function (p) { return { id: p[0].trim(), name: p[1].trim() }; });
-  }).catch(function () { modelLists[id] = []; })
-    .then(function () { modelLoading[id] = false; if (data) renderAccounts(); });
+  return api("/api/accounts/" + encodeURIComponent(id) + "/models" + (force ? "?refresh=1" : "")).then(function (r) {
+    if (!r.ok) throw new Error(r.text);
+    modelLists[id] = { models: Object.keys(r.models).map(function (mid) { return { id: mid, name: r.models[mid] }; }),
+      expires: Date.now() + 60000 };
+  }).catch(function () { modelLists[id] = { models: [], error: true, expires: Date.now() + 15000 }; })
+    .then(function () {
+      modelLoading[id] = false;
+      lastSig = "";
+      if (force && currentPanel() === "task") loadModelsForForm();
+    });
 }
 
 function setModel(id, value) {
@@ -175,14 +187,35 @@ function setModel(id, value) {
     .then(function () { modelBusy[id] = false; lastSig = ""; refresh(); });
 }
 
+function showAccountDetails(accountId, title, details) {
+  var dialog = document.getElementById("account-details");
+  document.getElementById("account-details-title").textContent = accountId + " · " + title;
+  document.getElementById("account-details-body").replaceChildren(details);
+  dialog.showModal();
+}
+
 function renderAccounts() {
-  var box = document.getElementById("accounts"); box.textContent = "";
+  var box = document.getElementById("accounts");
+  box.textContent = "";
   if (!data.accounts.length) { box.appendChild(el("div", "empty", "Агентов нет")); box.appendChild(addAgentCard()); return; }
   data.accounts.forEach(function (a) {
-    var st = accountState(a, data.now), card = el("div", "card");
+    var st = accountState(a, data.now), card = el("div", "card account-card");
     var top = el("div", "top");
-    top.appendChild(el("span", "name", a.id)); top.appendChild(pill("s-idle", a.role)); top.appendChild(pill(st.cls, st.text));
+    top.appendChild(el("span", "name", a.id)); top.appendChild(pill(st.cls, st.text));
+    if (a.logged_in) {
+      var reload = el("button", "account-refresh", "↻");
+      reload.type = "button";
+      reload.title = quotaBusy[a.id] ? "Обновляем модели и лимиты" : "Обновить модели и лимиты";
+      reload.setAttribute("aria-label", reload.title);
+      reload.disabled = !!quotaBusy[a.id] || !!modelLoading[a.id];
+      reload.onclick = function () { refreshAccount(a.id); };
+      top.appendChild(reload);
+    }
     card.appendChild(top);
+    var content = el("div", "account-content"), details = document.createDocumentFragment();
+    var hasError = false;
+    card.appendChild(content);
+    content.appendChild(el("div", "row muted account-email", "Почта: " + (a.email || "не определена")));
 
     var info = el("div", "row muted");
     if (a.busy_task) {
@@ -192,37 +225,76 @@ function renderAccounts() {
     } else {
       info.textContent = a.last_used ? "Последняя работа: " + ago(a.last_used, data.now) : "Ещё не работал";
     }
-    card.appendChild(info);
-    card.appendChild(modelRow(a));
+    content.appendChild(info);
+    var roles = el("div", "row"), roleSelect = el("select", "");
+    var codex = a.provider === "codex";
+    roleSelect.setAttribute("aria-label", "Роль " + a.id);
+    [["developer", "Разработчик"], ["reviewer", "Ревьюер"], ["both", "Разработчик и ревьюер"], ["debugger", "Отладчик"]].forEach(function (pair) {
+      var option = el("option", "", pair[1]);
+      option.value = pair[0]; option.selected = pair[0] === a.role; roleSelect.appendChild(option);
+    });
+    roleSelect.onchange = function () {
+      roleSelect.disabled = true;
+      accountCall("/api/accounts/" + encodeURIComponent(a.id) + "/role", "POST", { role: roleSelect.value })
+        .then(function () { rqModelsUntil = 0; })
+        .catch(function (e) { alert("Не удалось сменить роль: " + e.message); })
+        .then(function () { lastSig = ""; refresh(); });
+    };
+    roles.appendChild(el("span", "muted", "Роль: ")); roles.appendChild(roleSelect);
+    content.appendChild(roles);
+    content.appendChild(modelRow(a));
     if (a.egress) {
       var net = a.egress.mode === "own_ipv6" ? "свой IPv6-адрес (порт " + a.egress.port + ")"
         : a.egress.mode === "external_proxy" ? "внешний прокси " + a.egress.host : "общий IPv4 сервера";
-      card.appendChild(el("div", "row muted", "Выход в сеть: " + net));
+      content.appendChild(el("div", "row muted", "Выход в сеть: " + net));
     }
 
     if (a.logged_in === false) {
-      card.appendChild(el("div", "row muted", "Агент не войдёт в задачи, пока не выполнен вход в Google. Выполните на вашем Mac:"));
-      card.appendChild(pre("~/projects/gemini-pool/scripts/add_account.sh " + a.id));
+      details.appendChild(el("div", "row muted", codex
+        ? "Войдите в Codex CLI через ChatGPT на сервере пула."
+        : "Выполните вход в Google. Запустите на вашем Mac:"));
+      if (!codex) details.appendChild(pre("~/projects/gemini-pool/scripts/add_account.sh " + a.id));
     }
 
     if (a.state === "auth_error" && /not eligible|Verify your account|Eligibility/i.test(a.last_error || "")) {
-      card.appendChild(el("div", "row muted", "Google не допускает этот аккаунт, пока его не подтвердят. Откройте ссылку из результата проверки лимита ниже, подтвердите аккаунт и нажмите «Проверить лимит» ещё раз: если проверка пройдёт, агент заработает сам."));
+      details.appendChild(el("div", "row muted", "Подтвердите аккаунт Google по ссылке в сообщении и нажмите ↻ в карточке."));
     }
     if (a.last_error && (a.state !== "ok")) {
-      card.appendChild(el("div", "row muted", "Последняя ошибка:")); card.appendChild(pre(a.last_error));
+      hasError = true;
+      details.appendChild(el("div", "row muted", "Последняя ошибка"));
+      details.appendChild(linkified(a.last_error));
+    }
+    if (a.logged_in && modelLists[a.id] && modelLists[a.id].error) {
+      hasError = true;
+      details.appendChild(el("div", "row err", "Не удалось загрузить модели"));
+    }
+    if (modelErr[a.id]) {
+      hasError = true;
+      details.appendChild(el("div", "row err", modelErr[a.id]));
     }
 
-    var q = el("div", "row");
-    var btn = el("button", "", quotaBusy[a.id] ? "Проверяю…" : "Проверить лимит");
-    btn.disabled = !!quotaBusy[a.id];
-    btn.onclick = function () { checkQuota(a.id); };
-    q.appendChild(btn);
     var res = quotaFresh[a.id] || (a.quota_checked_at ? { checked_at: a.quota_checked_at, ok: !!a.quota_ok, text: a.quota_text } : null);
-    if (res) {
-      q.appendChild(el("span", "muted", "  проверено " + dateTime(res.checked_at) + (res.ok ? "" : " — не удалось")));
-      q.appendChild((res.ok && quotaView(res.text)) || linkified(res.text || "(пустой ответ)"));
+    if (res || a.logged_in) {
+      var q = el("div", "row account-quota");
+      var quotaStatus = quotaBusy[a.id] ? "Обновляем модели и лимиты…" : !res ? "Лимиты ещё не проверялись"
+        : "Лимиты · " + dateTime(res.checked_at) + (res.ok ? "" : " · не удалось проверить");
+      q.appendChild(el("div", "muted", quotaStatus));
+      if (res) {
+        var quota = res.ok && quotaView(res.text, codex);
+        if (quota) q.appendChild(quota);
+        else if (codex && res.ok) q.appendChild(el("div", "muted", "Codex не вернул данные о лимитах"));
+        else {
+          hasError = hasError || !res.ok;
+          details.appendChild(el("div", "row muted", "Результат проверки лимитов"));
+          details.appendChild(linkified(res.text || "(пустой ответ)"));
+        }
+      }
+      content.appendChild(q);
     }
-    card.appendChild(q);
+    Object.entries(a.quota_pauses || {}).forEach(function (pause) {
+      var label = pause[0] === "claude_gpt" ? "Claude и GPT" : "Gemini";
+      content.appendChild(el("div", "row muted", label + " · пауза до " + dateTime(pause[1])));
+    });
 
     var ops = el("div", "row ops");
     var toggle = el("button", "", a.enabled ? "Выключить" : "Включить");
@@ -235,6 +307,13 @@ function renderAccounts() {
       if (confirm("Удалить агента " + a.id + "? Его вход в Google будет стёрт, для возврата нужно войти заново.")) removeAccount(a.id);
     };
     ops.appendChild(del);
+    if (details.hasChildNodes()) {
+      var label = hasError ? "Ошибки" : a.logged_in === false ? "Как войти" : "Подробности";
+      var open = el("button", "", label);
+      open.type = "button";
+      open.onclick = function () { showAccountDetails(a.id, label, details.cloneNode(true)); };
+      ops.appendChild(open);
+    }
     card.appendChild(ops);
     box.appendChild(card);
   });
@@ -259,7 +338,7 @@ function addAgentCard() {
   card.appendChild(el("div", "name", "Новый агент"));
   var idInput = el("input", ""); idInput.value = nextAccountId(); idInput.maxLength = 16; idInput.setAttribute("aria-label", "Имя агента");
   var role = el("select", "");
-  [["developer", "developer: пишет код"], ["reviewer", "reviewer: проверяет"], ["debugger", "debugger: чинит ошибки"]].forEach(function (r) {
+  [["developer", "developer: пишет код"], ["reviewer", "reviewer: проверяет"], ["both", "Разработчик и ревьюер"], ["debugger", "debugger: чинит ошибки"]].forEach(function (r) {
     var o = el("option", "", r[1]); o.value = r[0]; role.appendChild(o);
   });
   var form = el("div", "row");
@@ -291,6 +370,7 @@ function setEnabled(id, enabled) {
 }
 function removeAccount(id) {
   accountCall("/api/accounts/" + encodeURIComponent(id), "DELETE")
+    .then(function () { delete modelLists[id]; delete modelErr[id]; delete quotaFresh[id]; })
     .catch(function (e) { if (e.auth) showLogin("Токен не подошёл"); else alert("Не удалось: " + e.message); })
     .then(function () { lastSig = ""; refresh(); });
 }
@@ -363,55 +443,65 @@ function renderDetail(t, d) {
   return body;
 }
 
-var LIST_MAX = 50;  // the full lists hold the last 50 entries
-function moreButton(box, shown, total, expanded, set) {
-  if (total <= shown && !expanded) return;
-  var b = el("button", "more", expanded ? "Свернуть" : "Показать все (" + total + ")");
-  b.onclick = function () { set(!expanded); render(); };
-  box.appendChild(b);
-}
-function isActiveTask(t) { return t.status === "queued" || t.status === "running"; }
-
 function renderTasks() {
-  var filters = document.getElementById("filters"); filters.textContent = "";
-  var all = data.tasks.slice(0, LIST_MAX);
-  var test = {
-    active: isActiveTask, all: function () { return true; },
+  document.getElementById("tasks-title").textContent = showHistory ? "История задач" : "Последние выполненные задачи";
+  var filters = document.getElementById("filters");
+  filters.textContent = "";
+  filters.hidden = !showHistory;
+  var all = data.finished_tasks || [];
+  var matches = {
+    all: function () { return true; },
     done: function (t) { return t.status === "done"; },
-    failed: function (t) { return t.status === "failed" || t.status === "needs_lead"; },
+    failed: function (t) { return t.status === "failed" || t.status === "needs_lead"; }
   };
-  [["active", "Активные"], ["done", "Готово"], ["failed", "Ошибки"], ["all", "Все"]].forEach(function (f) {
-    var n = all.filter(test[f[0]]).length;
-    var b = el("button", filter === f[0] ? "on" : "", f[1] + " (" + n + ")"); b.onclick = function () { filter = f[0]; renderTasks(); }; filters.appendChild(b);
-  });
-  var box = document.getElementById("tasks"); box.textContent = "";
-  var list = all.filter(test[filter] || test.all);
-  if (!list.length) { box.appendChild(el("div", "empty", filter === "active" ? "Активных задач нет" : "Задач нет")); return; }
-  list.forEach(function (t) {
-    var card = el("div", "task"), head = el("div", "head");
-    var statusBox = el("span", "");
-    statusBox.appendChild(pill("s-" + t.status, STATUS[t.status] || t.status));
-    if (stageLabel(t)) { statusBox.appendChild(document.createTextNode(" ")); statusBox.appendChild(pill("s-idle", stageLabel(t))); }
-    head.appendChild(statusBox);
-    head.appendChild(el("span", "mono", t.id));
-    head.appendChild(el("span", "goal", t.goal));
-    var meta = el("span", "meta");
-    meta.appendChild(document.createTextNode((t.account_id ? t.account_id + " · " : "") + t.role + " · "));
-    if (t.status === "running") meta.appendChild(liveSpan(t.started_at || t.updated_at, "идёт "));
-    else if (t.status === "queued") meta.appendChild(liveSpan(t.updated_at, "ждёт "));
-    else meta.appendChild(document.createTextNode(
-      (t.started_at ? "заняло " + span(t.updated_at - t.started_at) + " · " : "") + ago(t.updated_at, data.now)));
-    head.appendChild(meta);
-    head.onclick = function () {
-      openTasks[t.id] = !openTasks[t.id];
-      if (openTasks[t.id]) loadDetail(t.id);
+  if (showHistory) {
+    [["done", "Готово"], ["failed", "Ошибки"], ["all", "Все"]].forEach(function (item) {
+      var key = item[0], count = all.filter(matches[key]).length;
+      var button = el("button", filter === key ? "on" : "", item[1] + " (" + count + ")");
+      button.onclick = function () { filter = key; renderTasks(); };
+      filters.appendChild(button);
+    });
+  }
+  var box = document.getElementById("tasks");
+  box.textContent = "";
+  var list = showHistory ? all.filter(matches[filter]) : (data.recent_done || []);
+  if (!list.length) box.appendChild(el("div", "empty", showHistory ? "Задач нет" : "Выполненных задач пока нет"));
+  list.forEach(function (task) { box.appendChild(taskCard(task)); });
+  if (all.length || showHistory) {
+    var more = el("button", "more", showHistory ? "Свернуть историю" : "Вся история");
+    more.onclick = function () {
+      showHistory = !showHistory;
+      if (showHistory) filter = "all";
       renderTasks();
     };
-    card.appendChild(head);
-    if (t.note && !openTasks[t.id]) { var n = el("div", "muted", REASON[t.note] || t.note); n.style.padding = "0 14px 10px"; card.appendChild(n); }
-    if (openTasks[t.id]) card.appendChild(renderDetail(t, taskDetail[t.id]));
-    box.appendChild(card);
-  });
+    box.appendChild(more);
+  }
+}
+
+function taskCard(t) {
+  var card = el("div", "task"), head = el("div", "head");
+  var statusBox = el("span", "");
+  statusBox.appendChild(pill("s-" + t.status, STATUS[t.status] || t.status));
+  if (stageLabel(t)) { statusBox.appendChild(document.createTextNode(" ")); statusBox.appendChild(pill("s-idle", stageLabel(t))); }
+  head.appendChild(statusBox);
+  head.appendChild(el("span", "mono", t.id));
+  head.appendChild(el("span", "goal", t.goal));
+  var meta = el("span", "meta");
+  meta.appendChild(document.createTextNode((t.account_id ? t.account_id + " · " : "") + t.role + " · "));
+  if (t.status === "running") meta.appendChild(liveSpan(t.started_at || t.updated_at, "идёт "));
+  else if (t.status === "queued") meta.appendChild(liveSpan(t.updated_at, "ждёт "));
+  else meta.appendChild(document.createTextNode(
+    (t.started_at ? "заняло " + span(t.updated_at - t.started_at) + " · " : "") + ago(t.updated_at, data.now)));
+  head.appendChild(meta);
+  head.onclick = function () {
+    openTasks[t.id] = !openTasks[t.id];
+    if (openTasks[t.id]) loadDetail(t.id);
+    renderTasks(); renderPipelines();
+  };
+  card.appendChild(head);
+  if (t.note && !openTasks[t.id]) { var n = el("div", "muted", REASON[t.note] || t.note); n.style.padding = "0 14px 10px"; card.appendChild(n); }
+  if (openTasks[t.id]) card.appendChild(renderDetail(t, taskDetail[t.id]));
+  return card;
 }
 
 function stepChip(step) {
@@ -420,7 +510,8 @@ function stepChip(step) {
   var chip = el("div", "chip");
   var who = (step.account_id || (step.stage === "review" ? "ревьюер" : "разработчик")) + (step.model ? " · " + shortModel(step.model) : "");
   if (step.status === "queued") {
-    detail = liveSpan(step.created_at, step.stage === "review" ? "ждёт ревьюера " : "ждёт агента ");
+    detail = liveSpan(step.created_at, step.waiting_for_quota ? "ждёт квоту " :
+      step.stage === "review" ? "ждёт ревьюера " : "ждёт агента ");
   } else if (step.status === "running") {
     detail = liveSpan(step.started_at || step.updated_at, "идёт ");
   } else if (step.status === "done") {
@@ -442,11 +533,9 @@ function stepChip(step) {
 
 function renderPipelines() {
   var box = document.getElementById("pipelines"); box.textContent = "";
-  var every = (data.pipelines || []).slice(0, LIST_MAX);
-  if (!every.length) { box.appendChild(el("div", "empty", "Конвейеров пока нет. Задача с review=true проходит разработку, ревью и доработку сама.")); return; }
-  var live = every.filter(function (p) { return p.status === "active"; });
-  var list = showAllPipes ? every : live;
-  if (!list.length) box.appendChild(el("div", "empty", "Активных конвейеров нет"));
+  var list = (data.pipelines || []).filter(function (p) { return p.status === "active"; });
+  var standalone = data.active_standalone || [];
+  if (!list.length && !standalone.length) box.appendChild(el("div", "empty", "Активных задач нет"));
   list.forEach(function (p) {
     var card = el("div", "task"), head = el("div", "head");
     var queuedDev = p.waiting && (p.stage === "develop" || p.stage === "rework");
@@ -466,10 +555,6 @@ function renderPipelines() {
       if (i) steps.appendChild(el("span", "arrow", "→"));
       steps.appendChild(stepChip(st));
     });
-    var endText = p.status === "approved" ? ["s-done", "Одобрено, можно коммитить"]
-      : p.status === "needs_lead" ? ["s-needs", "Нужен тимлид: " + (REASON[p.reason] || p.reason || "")]
-      : p.status === "failed" ? ["s-failed", "Ошибка: " + (REASON[p.reason] || p.reason || "")] : null;
-    if (endText) { steps.appendChild(el("span", "arrow", "→")); steps.appendChild(pill(endText[0], endText[1])); }
     card.appendChild(steps);
     if (openTasks[p.id]) {
       var root = data.tasks.filter(function (t) { return t.id === p.id; })[0] || { id: p.id, repo: "", attempts: 1, status: p.status };
@@ -477,28 +562,7 @@ function renderPipelines() {
     }
     box.appendChild(card);
   });
-  moreButton(box, live.length, every.length, showAllPipes, function (v) { showAllPipes = v; });
-}
-
-function renderEvents() {
-  var box = document.getElementById("events"); box.textContent = "";
-  var evs = data.events.slice(0, LIST_MAX);
-  if (!evs.length) { box.appendChild(el("div", "empty", "Ошибок не было")); return; }
-  var RECENT = 3;
-  (showAllEvents ? evs : evs.slice(0, RECENT)).forEach(function (ev) {
-    var card = el("div", "event"), line = el("div", "line");
-    line.appendChild(pill("s-bad", KIND[ev.kind] || ev.kind));
-    line.appendChild(el("span", "muted", dateTime(ev.ts)));
-    if (ev.account_id) line.appendChild(el("span", "", ev.account_id));
-    if (ev.task_id) line.appendChild(el("span", "mono", ev.task_id));
-    card.appendChild(line);
-    if (ev.message) {
-      var det = el("details", ""); det.appendChild(el("summary", "muted", ev.message.split("\n")[0].slice(0, 140) || "подробнее"));
-      det.appendChild(pre(ev.message)); card.appendChild(det);
-    }
-    box.appendChild(card);
-  });
-  moreButton(box, Math.min(RECENT, evs.length), evs.length, showAllEvents, function (v) { showAllEvents = v; });
+  standalone.forEach(function (task) { box.appendChild(taskCard(task)); });
 }
 
 function renderMaintenance() {
@@ -529,7 +593,7 @@ function recoverTask(id) {
 }
 
 function cancelTask(id) {
-  cancelling[id] = true; renderTasks();
+  cancelling[id] = true; renderPipelines();
   api("/api/tasks/" + id + "/cancel", { method: "POST" })
     .catch(function (e) { if (e.auth) showLogin("Токен не подошёл"); else alert("Не удалось: " + e.message); })
     .then(function () { cancelling[id] = false; lastSig = ""; refresh(); });
@@ -546,7 +610,7 @@ function render() {
   renderMaintenance();
   var c = document.getElementById("conn"); c.className = "pill s-ok"; c.textContent = "онлайн";
   document.getElementById("updated").textContent = "обновлено " + clock(data.now);
-  renderCounters(); renderAccounts(); renderPipelines(); renderTasks(); renderEvents();
+  renderCounters(); renderAccounts(); renderPipelines(); renderTasks();
 }
 
 // ---- actions -----------------------------------------------------------
@@ -554,25 +618,32 @@ function loadDetail(id) {
   api("/api/tasks/" + id).then(function (d) { taskDetail[id] = d; if (data) { renderTasks(); renderPipelines(); } }).catch(function () {});
 }
 
-function checkQuota(id) {
-  quotaBusy[id] = true; renderAccounts();
-  api("/api/accounts/" + encodeURIComponent(id) + "/quota", { method: "POST" })
+function refreshAccount(id) {
+  quotaBusy[id] = true;
+  var quota = api("/api/accounts/" + encodeURIComponent(id) + "/quota", { method: "POST" })
     .then(function (r) { quotaFresh[id] = r; })
     .catch(function (e) {
       if (e.auth) return showLogin("Токен не подошёл");
       quotaFresh[id] = { checked_at: Date.now() / 1000, ok: false, text: "Не удалось выполнить проверку: " + e.message };
-    })
-    .then(function () { quotaBusy[id] = false; if (data) renderAccounts(); refresh(); });
+    });
+  var models = loadModels(id, true);
+  renderAccounts();
+  Promise.all([quota, models]).then(function () {
+    quotaBusy[id] = false;
+    if (data) renderAccounts();
+    refresh();
+  });
 }
 
 function refresh() {
   clearTimeout(timer);
   loadFiles();
+  if (currentPanel() === "task" && Date.now() >= rqModelsUntil) loadModelsForForm();
   api("/api/overview").then(function (d) {
     clockOffset = d.now - Date.now() / 1000;
     // Rebuild the page only when something changed (or every 15 s for the countdowns), and never
     // while the user has text selected, so clicks and selections are not destroyed by a refresh.
-    var sig = JSON.stringify([d.accounts, d.tasks, d.events, d.draining, d.running, d.disk && d.disk.low, d.pipelines, Math.floor(d.now / 15)]);
+    var sig = JSON.stringify([d.accounts, d.tasks, d.active_standalone, d.finished_tasks, d.recent_done, d.draining, d.running, d.disk && d.disk.low, d.pipelines, Math.floor(d.now / 15)]);
     var selecting = String(window.getSelection ? window.getSelection() : "").length > 0 ||
       (document.activeElement && ["SELECT", "INPUT"].indexOf(document.activeElement.tagName) >= 0);
     var first = !data;
@@ -813,15 +884,31 @@ document.getElementById("storage-close").onclick = function () { setPanel(null);
 document.getElementById("task-close").onclick = function () { setPanel(null); };
 
 // ---- task panel ----------------------------------------------------------
-var rqChecked = {}, rqModelsLoaded = false, rqSig = "", rqData = [];
+var rqChecked = {}, rqModels = [], rqModelsLoading = false, rqModelsUntil = 0, rqSig = "", rqData = [];
 function loadModelsForForm() {
-  if (rqModelsLoaded) return;
+  if (!token || rqModelsLoading) return;
+  rqModelsLoading = true;
   api("/api/models").then(function (d) {
-    rqModelsLoaded = true;
-    var sel = document.getElementById("rq-model");
-    d.models.forEach(function (m) { var o = el("option", "", m.name || m.id); o.value = m.id; sel.appendChild(o); });
-  }).catch(function () {});
+    rqModels = d.models;
+    renderRequestModels();
+  }).catch(function () {}).then(function () { rqModelsLoading = false; rqModelsUntil = Date.now() + 60000; });
 }
+function renderRequestModels() {
+  fillRequestModels(document.getElementById("rq-model"), document.getElementById("rq-role").value);
+  fillRequestModels(document.getElementById("rq-review-model"), "reviewer");
+}
+function fillRequestModels(sel, role) {
+  if (document.activeElement === sel) return;
+  var keep = sel.value;
+  sel.options.length = 1;
+  rqModels.filter(function (m) { return m.accounts.some(function (a) { return a.role === role; }); }).forEach(function (m) {
+    var o = el("option", "", m.name || m.id); o.value = m.id; sel.appendChild(o);
+  });
+  if (Array.prototype.some.call(sel.options, function (o) { return o.value === keep; })) sel.value = keep;
+}
+document.getElementById("rq-role").onchange = renderRequestModels;
+document.getElementById("rq-model").onblur = renderRequestModels;
+document.getElementById("rq-review-model").onblur = renderRequestModels;
 function fillSelect(sel, items, first) {
   var keep = sel.value;
   sel.textContent = "";
@@ -843,9 +930,15 @@ function renderRqForm() {
   fillSelect(document.getElementById("rq-save"), ups, "в новую загрузку");
 }
 function modeIsProject() { return document.querySelector('input[name="rq-mode"]:checked').value === "project"; }
+function updateReviewFields() {
+  var project = modeIsProject();
+  document.getElementById("rq-review-line").hidden = !project;
+  document.getElementById("rq-review-model-field").hidden = !project || !document.getElementById("rq-review").checked;
+}
 document.querySelectorAll('input[name="rq-mode"]').forEach(function (r) {
-  r.onchange = function () { document.getElementById("rq-review-line").hidden = !modeIsProject(); };
+  r.onchange = updateReviewFields;
 });
+document.getElementById("rq-review").onchange = updateReviewFields;
 function sendRequest() {
   var err = document.getElementById("rq-err"), btn = document.getElementById("rq-send");
   err.textContent = "";
@@ -853,11 +946,12 @@ function sendRequest() {
   if (!goal) { err.textContent = "Напишите, что нужно сделать"; return; }
   var project = modeIsProject() ? document.getElementById("rq-project").value : "";
   if (modeIsProject() && !project) { err.textContent = "Выберите проект из хранилища"; return; }
+  var review = modeIsProject() && document.getElementById("rq-review").checked;
   var body = { goal: goal, role: document.getElementById("rq-role").value,
     model: document.getElementById("rq-model").value || null,
     uploads: Object.keys(rqChecked).filter(function (k) { return rqChecked[k]; }),
     project: project || null, save_to: document.getElementById("rq-save").value || null,
-    review: modeIsProject() && document.getElementById("rq-review").checked };
+    review: review, review_model: review ? document.getElementById("rq-review-model").value || null : null };
   btn.disabled = true;
   api("/api/requests", { method: "POST", body: JSON.stringify(body) })
     .then(function () { document.getElementById("rq-goal").value = ""; rqChecked = {}; renderRqForm(); rqSig = ""; loadRequests(); refresh(); })

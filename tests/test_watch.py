@@ -177,5 +177,56 @@ class WatchTests(unittest.TestCase):
         self.assertIn("POOL_WATCH_ERROR auth", proc.stdout)
 
 
+class TlsTests(unittest.TestCase):
+    """A Mac python without root certificates must not look like a pool outage."""
+
+    def setUp(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        self.addCleanup(sys.path.remove, str(ROOT / "scripts"))
+        import pool_watch
+        self.watch = pool_watch
+
+    def test_falls_back_to_the_system_certificates_when_python_has_none(self):
+        import ssl
+        from unittest import mock
+        bare = mock.Mock()
+        bare.cert_store_stats.return_value = {"x509_ca": 0}
+        calls = []
+        real = ssl.create_default_context
+
+        def fake(*args, **kwargs):
+            calls.append(kwargs)
+            return bare if not kwargs else real(*args, **kwargs)
+
+        with mock.patch("ssl.create_default_context", fake), \
+                mock.patch("os.path.exists", return_value=True), mock.patch.object(self.watch, "MAC_CA_FILE", "/etc/ssl/cert.pem"):
+            if os.path.exists("/etc/ssl/cert.pem"):
+                self.watch.tls_context()
+                self.assertEqual(calls[-1], {"cafile": "/etc/ssl/cert.pem"})
+
+    def test_keeps_the_default_when_it_has_certificates(self):
+        import ssl
+        from unittest import mock
+        good = mock.Mock()
+        good.cert_store_stats.return_value = {"x509_ca": 120}
+        with mock.patch("ssl.create_default_context", return_value=good) as m:
+            self.assertIs(self.watch.tls_context(), good)
+            m.assert_called_once_with()
+
+    def test_certificate_failure_exits_with_its_own_message(self):
+        import ssl
+        import urllib.error
+        from unittest import mock
+        err = urllib.error.URLError(ssl.SSLCertVerificationError("unable to get local issuer certificate"))
+        token_file = Path(tempfile.mkdtemp()) / "token"
+        token_file.write_text(TOKEN)
+        env = {"PUBLIC_URL": "https://example.invalid", "POOL_TOKEN_FILE": str(token_file)}
+        with mock.patch.dict(os.environ, env), mock.patch.object(self.watch, "fetch", side_effect=err), \
+                mock.patch("builtins.print") as out:
+            self.assertEqual(self.watch.main(["aaaaaaaaaaaa"]), 2)
+        self.assertIn("tls", out.call_args[0][0])
+        self.assertIn("not a pool outage", out.call_args[0][0])
+
+
 if __name__ == "__main__":
     unittest.main()

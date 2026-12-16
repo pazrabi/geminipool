@@ -4,11 +4,11 @@
 # The restart switches the pause off by itself, so the queue resumes with the new version.
 set -euo pipefail
 
-URL="${PUBLIC_URL:-https://193-41-86-92.sslip.io}"
-HOST="${POOL_SSH_HOST:-root@193.41.86.92}"
+URL="${PUBLIC_URL:-https://pool.molokohub.site}"
+HOST="${POOL_SSH_HOST:?Set POOL_SSH_HOST}"
 KEY="${POOL_SSH_KEY:-$HOME/.ssh/aeza_pool}"
 TOKEN_FILE="${POOL_TOKEN_FILE:-$HOME/projects/.gemini-pool-mcp-token}"
-WAIT_S="${DRAIN_WAIT_SECONDS:-2100}"   # a task may run up to 30 minutes
+WAIT_S="${DRAIN_WAIT_SECONDS:-7500}"   # default task timeout plus five minutes
 TOKEN="$(cat "$TOKEN_FILE")"
 SSH=(ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes)
 
@@ -25,6 +25,7 @@ while true; do
   [ "$running" = "0" ] && break
   if [ "$SECONDS" -ge "$deadline" ]; then
     echo "Still $running task(s) running after ${WAIT_S}s; not deploying. Intake resumed."
+    resume
     exit 1
   fi
   echo "$(date +%H:%M:%S) waiting for $running running task(s)..."

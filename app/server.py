@@ -267,7 +267,8 @@ button{{font:inherit;padding:10px 18px;cursor:pointer}}.err{{color:#c8382d}}.mon
             models = re.fullmatch(r"/api/accounts/([A-Za-z0-9_-]{1,32})/models", path)
             if models:
                 try:
-                    return self._json(200, _pool.list_models(models.group(1)))
+                    return self._json(200, _pool.list_models(models.group(1), refresh=urllib.parse.parse_qs(
+                        urllib.parse.urlsplit(self.path).query).get("refresh") == ["1"]))
                 except ValueError as exc:
                     return self._json(404, {"error": str(exc)})
             match = re.fullmatch(r"/api/tasks/([0-9a-f]{12})", path)
@@ -301,7 +302,7 @@ button{{font:inherit;padding:10px 18px;cursor:pointer}}.err{{color:#c8382d}}.mon
                 return self._json(200, _pool.check_quota(match.group(1)))
             except ValueError as exc:
                 return self._json(404, {"error": str(exc)})
-        if path == "/api/accounts" or re.fullmatch(r"/api/accounts/([A-Za-z0-9_-]{1,32})/enabled", path):
+        if path == "/api/accounts" or re.fullmatch(r"/api/accounts/([A-Za-z0-9_-]{1,32})/(enabled|role)", path):
             if not self._authorized():
                 return self._json(401, {"error": "unauthorized"})
             assert _pool is not None
@@ -311,9 +312,11 @@ button{{font:inherit;padding:10px 18px;cursor:pointer}}.err{{color:#c8382d}}.mon
                     raise ValueError("body must be a JSON object")
                 if path == "/api/accounts":
                     return self._json(201, _pool.add_account(str(body.get("id", "")), str(body.get("role", "developer"))))
+                account_id = path.split("/")[3]
+                if path.endswith("/role"):
+                    return self._json(200, _pool.set_account_role(account_id, str(body.get("role", ""))))
                 if not isinstance(body.get("enabled"), bool):
                     raise ValueError('body must be {"enabled": true|false}')
-                account_id = path.split("/")[3]
                 return self._json(200, _pool.set_account_enabled(account_id, body["enabled"]))
             except ValueError as exc:
                 return self._json(400, {"error": str(exc)})
@@ -416,6 +419,9 @@ button{{font:inherit;padding:10px 18px;cursor:pointer}}.err{{color:#c8382d}}.mon
             model = body.get("model")
             if model is not None and not isinstance(model, str):
                 raise ValueError("model must be a string")
+            review_model = body.get("review_model")
+            if review_model is not None and not isinstance(review_model, str):
+                raise ValueError("review_model must be a string")
             attach = body.get("uploads", [])
             if not isinstance(attach, list) or not all(isinstance(i, str) for i in attach) or len(attach) > 30:
                 raise ValueError("uploads must be a list of ids")
@@ -426,7 +432,7 @@ button{{font:inherit;padding:10px 18px;cursor:pointer}}.err{{color:#c8382d}}.mon
             info = _pool.submit_with_info(
                 role=role, goal=goal.strip(), repo=f"upload:{project}" if project else "scratch", allowed_files=["*"],
                 base_branch="main", model=model or None, review=bool(body.get("review")) and bool(project),
-                uploads=attach, save_to=body.get("save_to"), origin="panel")
+                review_model=review_model, uploads=attach, save_to=body.get("save_to"), origin="panel")
             return self._json(201, {"task_id": info["task_id"], "warnings": info["warnings"]})
         except ValueError as exc:
             return self._json(400, {"error": str(exc)})

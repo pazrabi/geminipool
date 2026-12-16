@@ -61,5 +61,5 @@ class ReportsMixin:
 
     def model_guide(self) -> list[dict[str, Any]]:
         stats = self.model_stats()
-        return [{"id": mid, "name": name, **model_hint(mid), "stats": stats.get(mid)}
-                for mid, name in self.model_catalog().items()]
+        return [{"id": mid, **entry, **model_hint(mid), "stats": stats.get(mid)}
+                for mid, entry in self.model_inventory().items()]

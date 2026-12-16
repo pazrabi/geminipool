@@ -68,6 +68,25 @@ class AccountTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.pool.add_account("acc2")
 
+    def test_email_comes_from_current_login_without_exposing_credentials(self):
+        log_in(self.pool, "acc1")
+        path = self.pool.profiles / "acc1" / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        path.write_text(json.dumps({"id_token_email": "first@example.com", "token": {"access_token": "secret"}}))
+        self.assertEqual(self.accounts()["acc1"]["email"], "first@example.com")
+        self.assertNotIn("secret", json.dumps(self.accounts()))
+        path.write_text(json.dumps({"id_token_email": "second@example.com"}))
+        self.assertEqual(self.accounts()["acc1"]["email"], "second@example.com")
+        path.unlink()
+        self.assertIsNone(self.accounts()["acc1"]["email"])
+
+    def test_missing_or_invalid_email_does_not_break_account_listing(self):
+        self.assertIsNone(self.accounts()["acc1"]["email"])
+        log_in(self.pool, "acc1")
+        path = self.pool.profiles / "acc1" / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        for content in ('broken', '[]', 'null', '{}', '{"id_token_email":42}', '{"id_token_email":" "}'):
+            path.write_text(content)
+            self.assertIsNone(self.accounts()["acc1"]["email"], content)
+
     def test_without_login_requirement_every_account_takes_tasks(self):
         self.pool.add_account("acc2")
         queue_task(self.pool, "aaaaaaaaaaa1")
