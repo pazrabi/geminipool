@@ -12,13 +12,14 @@ import argparse
 import json
 import os
 import re
+import ssl
 import sys
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-DEFAULT_URL = "https://193-41-86-92.sslip.io"
+DEFAULT_URL = "https://pool.molokohub.site"
 DEFAULT_TOKEN_FILE = "~/projects/.gemini-pool-mcp-token"
 FINISHED = ("done", "failed", "needs_lead")
 TASK_ID = re.compile(r"[0-9a-f]{12}")
@@ -74,9 +75,21 @@ def describe(task):
     return " ".join(parts)
 
 
-def fetch(url, token, task_id):
+MAC_CA_FILE = "/etc/ssl/cert.pem"
+
+
+def tls_context():
+    """Python from python.org on a Mac ships without root certificates until its "Install Certificates" step is run, and
+    then every request fails with CERTIFICATE_VERIFY_FAILED while curl and the browser work. Fall back to the system file."""
+    ctx = ssl.create_default_context()
+    if not ctx.cert_store_stats().get("x509_ca") and os.path.exists(MAC_CA_FILE):
+        ctx = ssl.create_default_context(cafile=MAC_CA_FILE)
+    return ctx
+
+
+def fetch(url, token, task_id, context=None):
     request = urllib.request.Request("%s/api/tasks/%s" % (url, task_id), headers={"Authorization": "Bearer " + token})
-    with urllib.request.urlopen(request, timeout=30) as response:
+    with urllib.request.urlopen(request, timeout=30, context=context) as response:
         return json.load(response)
 
 
@@ -96,11 +109,12 @@ def main(argv=None):
         else:
             print("POOL id=%s status=unknown" % safe(task_id), flush=True)
 
+    context = tls_context()
     failures = 0
     while pending:
         for task_id in list(pending):
             try:
-                task = fetch(url, token, task_id)
+                task = fetch(url, token, task_id, context)
                 failures = 0
             except urllib.error.HTTPError as exc:
                 if exc.code == 401:
@@ -112,7 +126,11 @@ def main(argv=None):
                     continue
                 failures += 1
                 continue
-            except (urllib.error.URLError, OSError, ValueError):
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                if isinstance(getattr(exc, "reason", None), ssl.SSLCertVerificationError):
+                    print("POOL_WATCH_ERROR tls: the certificate cannot be verified on this computer (python has no root "
+                          "certificates); this is not a pool outage", flush=True)
+                    return 2
                 failures += 1
                 if failures == 30:  # one notice after a long outage, then keep trying quietly
                     print("POOL_WATCH_ERROR the pool has been unreachable for a while; still retrying", flush=True)

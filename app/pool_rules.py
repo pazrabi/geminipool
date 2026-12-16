@@ -9,13 +9,44 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 ROLES = ("developer", "reviewer", "debugger")
+ACCOUNT_ROLES = (*ROLES, "both")
+
+
+def account_roles(role: str) -> tuple[str, ...]:
+    return ("developer", "reviewer") if role == "both" else (role,)
+
+
+def quota_group(model: str | None) -> str | None:
+    """Group the model IDs into the shared limits shown by agy /usage."""
+    model = (model or "").lower()
+    if model.startswith(("claude-", "gpt-")):
+        return "claude_gpt"
+    if model.startswith("gemini-"):
+        return "gemini"
+    return None
+
+
+USAGE_GROUPS = {"Gemini Models": "gemini", "Claude and GPT models": "claude_gpt"}
+
+
+def available_quota_groups(text: str) -> set[str]:
+    remaining: dict[str, list[int]] = {}
+    for line in text.splitlines():
+        fields = line.split("\t")
+        if len(fields) == 4 and fields[0] in USAGE_GROUPS and re.fullmatch(r"\d+%", fields[2].strip()):
+            remaining.setdefault(USAGE_GROUPS[fields[0]], []).append(int(fields[2].strip()[:-1]))
+    return {group for group, values in remaining.items() if min(values) > 0}
+
+
 MAX_ATTEMPTS = 3
 QUOTA_PAUSE_S = 5 * 3600
 NETWORK_RETRY_S = 30
-TASK_TIMEOUT_S = int(os.environ.get("POOL_TASK_TIMEOUT", "1800"))
+TASK_TIMEOUT_S = int(os.environ.get("POOL_TASK_TIMEOUT", "7200"))
 TEST_TIMEOUT_S = int(os.environ.get("POOL_TEST_TIMEOUT", "900"))
 
-QUOTA_RE = re.compile(r"RESOURCE_EXHAUSTED|\b429\b|quota|rate.?limit|too many requests", re.I)
+CODEX_DEFAULT_MODEL = "codex-default"
+CODEX_MODEL_PREFIX = "codex-"
+QUOTA_RE = re.compile(r"RESOURCE_EXHAUSTED|\b429\b|quota|rate.?limit|usage limit|too many requests", re.I)
 AUTH_RE = re.compile(
     r"\b401\b|UNAUTHENTICATED|API key not valid|PERMISSION_DENIED|no auth|not eligible|Verify your account|"
     r"Eligibility check failed|Authentication required|visit the URL to log in",
@@ -127,6 +158,12 @@ CREATE TABLE IF NOT EXISTS quota (
     ok INTEGER NOT NULL,
     output TEXT
 );
+CREATE TABLE IF NOT EXISTS quota_pauses (
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    quota_group TEXT NOT NULL,
+    paused_until REAL NOT NULL,
+    PRIMARY KEY (account_id, quota_group)
+);
 """
 
 
@@ -213,7 +250,7 @@ def patterns_overlap(a: list[str], b: list[str]) -> tuple[str, str] | None:
     return None
 
 
-_MODEL_RE = re.compile(r"gemini-(\d+(?:\.\d+)?)-(flash|pro)(?:-(low|medium|high))?$")
+_MODEL_RE = re.compile(r"gemini-(\d+(?:\.\d+)?)-(flash|pro|argon|carbon)(?:-(low|medium|high))?$")
 _MODEL_HINTS = {
     ("flash", "low"): "fastest and lightest: mechanical edits, renames, docs, small well-specified changes",
     ("flash", "medium"): "fast, a little reasoning: ordinary tasks with a clear specification",

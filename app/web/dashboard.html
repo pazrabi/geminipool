@@ -45,13 +45,11 @@
   <div class="counters" id="counters"></div>
   <h2>Агенты</h2>
   <div class="grid" id="accounts"></div>
-  <h2>Конвейеры</h2>
+  <h2>Активные задачи и конвейеры</h2>
   <div id="pipelines"></div>
-  <h2>Задачи</h2>
-  <div class="filters" id="filters"></div>
+  <h2 id="tasks-title">Последние выполненные задачи</h2>
+  <div class="filters" id="filters" hidden></div>
   <div id="tasks"></div>
-  <h2>Ошибки агентов</h2>
-  <div id="events"></div>
 </main>
 <aside id="storage-panel" class="drawer" aria-label="Хранилище" aria-hidden="true">
   <div class="sp-head"><b>Хранилище</b><button id="storage-close" title="Закрыть">×</button></div>
@@ -87,6 +85,7 @@
   <div class="rq-line"><label><input type="radio" name="rq-mode" value="project"> Проект из хранилища</label>
     <select id="rq-project"></select></div>
   <div class="rq-line" id="rq-review-line" hidden><label><input type="checkbox" id="rq-review"> с ревью (разработчик, ревьюер, доработка)</label></div>
+  <div class="rq-line" id="rq-review-model-field" hidden><label>Модель ревьюера <select id="rq-review-model"><option value="">по умолчанию</option></select></label></div>
   <div class="rq-sec">Куда положить файлы, которые создаст агент</div>
   <div class="rq-line"><select id="rq-save"><option value="">в новую загрузку</option></select></div>
   <div class="rq-line"><button class="primary" id="rq-send">Отправить</button></div>
@@ -96,6 +95,13 @@
 </aside>
 
 
+<dialog id="account-details" class="account-dialog" aria-labelledby="account-details-title">
+  <header>
+    <h2 id="account-details-title"></h2>
+    <form method="dialog"><button type="submit" autofocus>Закрыть</button></form>
+  </header>
+  <div id="account-details-body"></div>
+</dialog>
 <script src="/dashboard.js"></script>
 </body>
 </html>

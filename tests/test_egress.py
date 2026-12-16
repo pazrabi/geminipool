@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from ipaddress import IPv6Network
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app"))
 
@@ -56,16 +57,22 @@ class EgressTests(unittest.TestCase):
         self.accounts.write_text(json.dumps(items))
 
     def egress(self, **kw):
-        return Egress(self.accounts, prefix="2a0b:4140:37a", device="net0", base_port=self.base,
+        return Egress(self.accounts, network=IPv6Network("2a0b:4140:37a::/48"), device="net0", base_port=self.base,
                       manage_addresses=False, source_override={self.port: "::1"}, **kw)
 
     def run_async(self, coro):
         return asyncio.run(coro)
 
     def test_each_port_has_its_own_ipv6_address(self):
-        e = Egress(self.accounts, "2a0b:4140:37a", "net0")
+        e = Egress(self.accounts, IPv6Network("2a0b:4140:37a::/48"), "net0")
         self.assertEqual(e.source_for(3101), "2a0b:4140:37a:101::10")
         self.assertEqual(e.source_for(3102), "2a0b:4140:37a:102::10")
+        self.assertNotEqual(e.source_for(3101), e.source_for(3102))
+
+    def test_source_stays_in_assigned_64(self):
+        network = IPv6Network("2001:db8:1:2::/64")
+        e = Egress(self.accounts, network, "net0")
+        self.assertEqual(e.source_for(3101), "2001:db8:1:2::3000:101")
         self.assertNotEqual(e.source_for(3101), e.source_for(3102))
 
     def test_only_local_proxy_urls_in_range_are_served(self):

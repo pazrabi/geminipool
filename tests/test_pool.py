@@ -143,6 +143,49 @@ class PoolTests(unittest.TestCase):
         self.assertEqual(t["status"], "done")
         self.assertFalse(t["report"]["tests"]["passed"])
 
+    def test_shared_claude_quota_blocks_opus_but_leaves_gemini_available_for_both_roles(self):
+        self.pool.set_account_role("acc1", "both")
+        self.pool.set_account_enabled("acc2", False)
+        self.pool.set_account_enabled("rev1", False)
+        sonnet = "claude-sonnet-4-6"
+        opus = "claude-opus-4-6-thinking"
+        gemini = "gemini-3.8-flash-high"
+        self.pool.models_lister = lambda env: (True, f"{sonnet}\tSonnet\n{opus}\tOpus\n{gemini}\tGemini")
+        self.agent.script = [failing("429 quota exceeded")]
+        blocked = self.submit(model=sonnet)
+        self.run_pool()
+        self.assertEqual(self.pool.get_task(blocked)["status"], "queued")
+        alt_claude = self.submit(model=opus)
+        implicit = self.submit()
+        review = self.submit(role="reviewer", model=gemini)
+        self.run_pool()
+        self.assertEqual(self.pool.get_task(alt_claude)["attempts"], 0)
+        self.assertEqual(self.pool.get_task(implicit)["run_model"], gemini)
+        self.assertEqual(self.pool.get_task(implicit)["status"], "done")
+        self.assertEqual(self.pool.get_task(review)["status"], "done")
+        self.assertEqual(self.pool.get_task(review)["account_id"], "acc1")
+        account = next(a for a in self.pool.list_accounts() if a["id"] == "acc1")
+        self.assertEqual(account["state"], "ok")
+        self.assertGreater(account["quota_pauses"]["claude_gpt"], time.time())
+        self.pool.quota_checker = lambda env: (True, "Claude and GPT models\tWeekly\t10%\t2026-11-29T00:00:00Z\n"
+                                                     "Claude and GPT models\tFive Hour\t0%\t2026-11-22T20:00:00Z")
+        self.pool.check_quota("acc1")
+        self.assertIsNone(self.pool._claim_next())
+        self.pool.quota_checker = lambda env: (True, "Claude and GPT models\tWeekly\t10%\t2026-11-29T00:00:00Z")
+        self.pool.check_quota("acc1")
+        self.assertEqual(self.pool._claim_next(), (blocked, "acc1"))
+
+    def test_migrates_legacy_pause_using_event_model_and_reset(self):
+        task = self.submit(model="claude-sonnet-4-6")
+        error = "429 quota exceeded. Resets in 4h."
+        end = time.time() + poolmod.quota_pause_seconds(error)
+        self.pool._pause("acc1", "quota", end, "old tail")
+        self.pool._event("quota limit", "acc1", task, error)
+        self.pool._init_db()
+        account = next(a for a in self.pool.list_accounts() if a["id"] == "acc1")
+        self.assertEqual(account["state"], "ok")
+        self.assertEqual(account["quota_pauses"], {"claude_gpt": end})
+
     def test_quota_pauses_account_and_moves_task(self):
         self.agent.script = [failing("Error: 429 RESOURCE_EXHAUSTED quota exceeded"), write_file("src/x.py")]
         tid = self.submit()
@@ -364,15 +407,13 @@ class PoolTests(unittest.TestCase):
         self.assertEqual(self.agent.calls[-1]["model"], "gemini-b")
         self.assertEqual(pool.get_task(tid)["report"]["model"], "gemini-b")
 
-    def test_non_gemini_models_are_hidden_and_rejected(self):
+    def test_model_catalog_includes_other_providers(self):
         self.pool.models_lister = lambda env: (
             True, "gemini-a\tGemini A\nclaude-sonnet-4-6\tClaude Sonnet 4.6\ngpt-oss-120b-medium\tGPT-OSS 120B")
-        self.assertEqual(list(self.pool.model_catalog()), ["gemini-a"])
-        self.assertEqual(self.pool.list_models("acc1")["text"], "gemini-a\tGemini A")
-        with self.assertRaises(ValueError):
-            self.submit(model="claude-sonnet-4-6")
-        with self.assertRaises(ValueError):
-            self.pool.set_model("acc1", "gpt-oss-120b-medium")
+        self.assertEqual(list(self.pool.model_catalog()), ["gemini-a", "claude-sonnet-4-6", "gpt-oss-120b-medium"])
+        self.assertEqual(self.pool.set_model("acc1", "gpt-oss-120b-medium")["model"], "gpt-oss-120b-medium")
+        tid = self.submit(model="claude-sonnet-4-6")
+        self.assertEqual(self.pool._claim_next()[0], tid)
 
     def test_unknown_task_model_is_rejected_with_the_available_list(self):
         self.pool.models_lister = lambda env: (True, "gemini-a\tGemini A\ngemini-b\tGemini B")
@@ -380,10 +421,12 @@ class PoolTests(unittest.TestCase):
             self.submit(model="gpt-9")
         self.assertIn("gemini-b", str(ctx.exception))
 
-    def test_model_check_is_skipped_when_the_list_is_unavailable(self):
+    def test_explicit_model_requires_a_confirmed_account(self):
         self.pool.models_lister = lambda env: (False, "agy failed")
-        tid = self.submit(model="anything")
-        self.assertEqual(self.pool.get_task(tid)["model"], "anything")
+        with self.assertRaisesRegex(ValueError, "could not confirm"):
+            self.submit(model="anything")
+        tid = self.submit()
+        self.assertEqual(self.pool._claim_next()[0], tid)
 
     def test_old_database_gets_the_model_column(self):
         import sqlite3
@@ -482,6 +525,66 @@ class PoolTests(unittest.TestCase):
         self.assertEqual(self.pool.get_task(tid)["status"], "running")
         self.pool._recover()
         self.assertEqual(self.pool.get_task(tid)["status"], "queued")
+
+
+class ReviewersTakeScratchTests(unittest.TestCase):
+    """POOL_REVIEWERS_TAKE_SCRATCH: an idle reviewer account may run scratch developer tasks."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.remote = self.tmp / "remote"
+        self.remote.mkdir()
+        git(self.remote, "init", "-q", "-b", "main")
+        (self.remote / "README.md").write_text("hi\n")
+        git(self.remote, "add", "-A")
+        git(self.remote, "commit", "-q", "-m", "init")
+        self.agent = FakeAgent()
+
+    def make_pool(self, enabled):
+        pool = Pool(self.tmp / "data", runner=self.agent, allow_local_repos=True, reviewers_take_scratch=enabled,
+                    accounts=[{"id": "dev1", "role": "developer"}, {"id": "rev1", "role": "reviewer"}])
+        pool._exec("UPDATE accounts SET busy_task = 'other' WHERE id = 'dev1'")  # the only developer is busy
+        return pool
+
+    def test_reviewer_takes_scratch_when_no_review_waits(self):
+        pool = self.make_pool(True)
+        tid = pool.submit("developer", "pick vacancies", "scratch", [])
+        self.assertEqual(pool._claim_next(), (tid, "rev1"))
+        asyncio.run(pool._execute(tid, "rev1"))
+        task = pool.get_task(tid)
+        self.assertEqual(task["status"], "done", task["report"])
+        self.assertEqual(task["role"], "developer")
+        self.assertEqual(task["report"]["account"], "rev1")
+        prompt = self.agent.calls[-1]["prompt"]
+        self.assertIn("scratch space", prompt)  # developer rules for scratch
+        self.assertNotIn("VERDICT", prompt)  # not the review rules
+
+    def test_review_goes_to_the_reviewer_first(self):
+        pool = self.make_pool(True)
+        scratch = pool.submit("developer", "pick vacancies", "scratch", [])  # older than the review
+        review = pool.submit("reviewer", "review it", str(self.remote), ["*"])
+        self.assertEqual(pool._claim_next(), (review, "rev1"))
+        self.assertIsNone(pool._claim_next())  # rev1 is busy now; the scratch task waits for an account
+        self.assertEqual(pool.get_task(scratch)["status"], "queued")
+
+    def test_review_held_by_retry_delay_still_blocks_scratch(self):
+        pool = self.make_pool(True)
+        review = pool.submit("reviewer", "review it", str(self.remote), ["*"])
+        pool._exec("UPDATE tasks SET not_before = ? WHERE id = ?", (time.time() + 600, review))
+        pool.submit("developer", "pick vacancies", "scratch", [])
+        self.assertIsNone(pool._claim_next())
+
+    def test_reviewer_never_takes_repository_developer_tasks(self):
+        pool = self.make_pool(True)
+        pool.submit("developer", "add x", str(self.remote), ["src/*.py"])
+        self.assertIsNone(pool._claim_next())
+
+    def test_off_by_default_keeps_strict_roles(self):
+        pool = Pool(self.tmp / "data", runner=self.agent, allow_local_repos=True,
+                    accounts=[{"id": "dev1", "role": "developer"}, {"id": "rev1", "role": "reviewer"}])
+        pool._exec("UPDATE accounts SET busy_task = 'other' WHERE id = 'dev1'")
+        pool.submit("developer", "pick vacancies", "scratch", [])
+        self.assertIsNone(pool._claim_next())
 
 
 if __name__ == "__main__":

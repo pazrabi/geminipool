@@ -27,9 +27,10 @@ flash high; сложное и рискованное (деньги, безопа
 разработчика: pro low для обычных задач, pro high для рискованных. Тяжёлые модели обычно расходуют лимит быстрее, так что \
 не ставь pro там, где хватает flash. Модель разработчика задаёт параметр model, ревьюера review_model; не указал, значит \
 выберет сам агент.
-3. Сразу после submit_task запусти Monitor с командой `python3 ~/projects/gemini-pool/scripts/pool_watch.py <task_id> [<task_id> ...]` \
-(timeout_ms 1800000, описание «задачи пула»). Он сообщит, когда задача (для конвейера: весь конвейер) закончится, и сам \
-завершится. Если Monitor истёк, а задачи ещё идут, запусти его снова для оставшихся id.
+3. Жди завершения задач одним локальным процессом: `python3 ~/projects/gemini-pool/scripts/pool_watch.py <task_id> [<task_id> ...]`. \
+В Claude Code запусти его через Monitor, в Codex через терминал и жди вывода того же процесса. Скрипт сам проверяет статусы \
+и печатает только итог каждой задачи или всего конвейера. Не вызывай task_status циклом и не пересказывай статусы running. \
+Используй task_status для разовой проверки по запросу. Если наблюдение прервалось, возобнови его для оставшихся id.
 4. Строка `POOL ... status=done`: конвейер одобрен ревьюером (в конвейере есть `rounds=` и `verdict=approved`). Прочитай \
 task_result (там итог разработчика, итог ревьюера, итоговая ветка branch, изменённые файлы, тесты). Дальше твоя часть: \
 `git fetch origin <branch>` в репозитории проекта, быстрая проверка итога и правил проекта (глубокое ревью уже сделано), \
@@ -96,7 +97,7 @@ TOOLS = [
     },
     {
         "name": "task_status",
-        "description": "Status of one task: queued, running, done or failed.",
+        "description": "One-time status check. To wait for completion, run scripts/pool_watch.py locally instead of polling this tool.",
         "inputSchema": {**_OBJ, "properties": {"task_id": {"type": "string"}}, "required": ["task_id"]},
     },
     {
@@ -116,8 +117,8 @@ TOOLS = [
     },
     {
         "name": "list_models",
-        "description": "Model ids for `model` / `review_model`, with display names, a hint read off the id (family, generation, "
-                       "reasoning effort) and the pool's measured history per model (finished tasks, share done, median seconds).",
+        "description": "Model ids for `model` / `review_model`, with the accounts and roles that offer each model, "
+                       "display names, reasoning hints where known, and the pool's measured history per model.",
         "inputSchema": _OBJ,
     },
     {

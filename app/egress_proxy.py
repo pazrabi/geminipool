@@ -2,9 +2,10 @@
 """Per-agent egress: one local proxy per agent, each sending its traffic out from its own IPv6 address.
 
 An agent whose `proxy` in accounts.json is `http://127.0.0.1:<port>` (port 3001..3999) gets a listener on that port. The
-listener only accepts HTTPS tunnelling (CONNECT) and opens the outgoing connection from an address of the server's
-IPv6 /48 that belongs to this port alone: `<prefix>:<port-3000>::10`, for example port 3101 -> `<prefix>:101::10`. The
-addresses are added to the network interface on demand. Destinations without an IPv6 address fall back to the server's
+listener only accepts HTTPS tunnelling (CONNECT) and opens the outgoing connection from a unique address in the
+server's IPv6 range. A /48 keeps the historical `<prefix>:101::10` layout for port 3101. Longer prefixes up to /64
+use host addresses, for example `<prefix>::3000:101` in a /64. The addresses are added to the network interface on
+demand. Destinations without an IPv6 address fall back to the server's
 IPv4 (counted and logged, so it is visible). The service watches accounts.json, so adding an agent needs no restart.
 
 Needs CAP_NET_ADMIN (to add the addresses); nothing else. Standard library only.
@@ -20,6 +21,7 @@ import re
 import socket
 import subprocess
 import sys
+from ipaddress import IPv6Address, IPv6Interface, IPv6Network
 from pathlib import Path
 
 log = logging.getLogger("egress")
@@ -34,22 +36,26 @@ IDLE_TIMEOUT = 900
 RELOAD_S = 15
 
 
-def detect_network() -> tuple[str, str]:
-    """(interface, /48 prefix) of the server's global IPv6 range, e.g. ('net0', '2a0b:4140:37a')."""
-    out = subprocess.run(["ip", "-6", "-o", "addr", "show", "scope", "global"], capture_output=True, text=True).stdout
-    for line in out.splitlines():
-        parts = line.split()
-        ip, plen = parts[3].split("/")
-        if int(plen) <= 48:
-            return parts[1], ":".join(ip.split(":")[:3])
-    raise RuntimeError("this server has no global IPv6 range of /48 or larger, so agents cannot be given their own addresses")
+def detect_network() -> tuple[str, IPv6Network]:
+    """Find a public IPv6 range on a default-route interface."""
+    routes = subprocess.check_output(["ip", "-j", "-6", "route", "show", "default"], text=True)
+    addresses = subprocess.check_output(["ip", "-j", "-6", "addr", "show", "scope", "global"], text=True)
+    interfaces = {entry["ifname"]: entry["addr_info"] for entry in json.loads(addresses)}
+    for route in sorted(json.loads(routes), key=lambda entry: entry.get("metric", 0)):
+        device = route.get("dev")
+        for addr in interfaces.get(device, []):
+            interface = IPv6Interface(f"{addr['local']}/{addr['prefixlen']}")
+            if interface.ip.is_global and interface.network.prefixlen <= 64:
+                prefixlen = max(48, interface.network.prefixlen)
+                return device, IPv6Network((interface.ip, prefixlen), strict=False)
+    raise RuntimeError("no public IPv6 range of /64 or larger on a default-route interface")
 
 
 class Egress:
-    def __init__(self, accounts_path: Path, prefix: str, device: str | None, base_port: int = BASE_PORT,
+    def __init__(self, accounts_path: Path, network: IPv6Network, device: str | None, base_port: int = BASE_PORT,
                  manage_addresses: bool = True, bind_host: str = "127.0.0.1", source_override: dict[int, str] | None = None):
         self.accounts_path = Path(accounts_path)
-        self.prefix, self.device = prefix, device
+        self.network, self.device = network, device
         self.base_port = base_port
         self.manage_addresses = manage_addresses
         self.bind_host = bind_host
@@ -61,7 +67,15 @@ class Egress:
     # ---- addresses and configuration ------------------------------------------------------------------------------
 
     def source_for(self, port: int) -> str:
-        return self.source_override.get(port) or f"{self.prefix}:{port - self.base_port}::10"
+        if port in self.source_override:
+            return self.source_override[port]
+        # Preserve the historical decimal spelling of the port offset in the IPv6 hextet.
+        offset = int(str(port - self.base_port), 16)
+        if self.network.prefixlen == 48:
+            host = (offset << 64) | 0x10
+        else:
+            host = (0x3000 << 16) | offset
+        return str(IPv6Address(int(self.network.network_address) | host))
 
     def wanted(self) -> dict[int, str]:
         """port -> agent id, for every agent configured to use a local egress port."""
@@ -189,9 +203,9 @@ def main() -> None:
     parser.add_argument("--accounts", default="/var/lib/gemini-pool/accounts.json")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    device, prefix = detect_network()
-    log.info("IPv6 range %s::/48 on %s", prefix, device)
-    asyncio.run(Egress(Path(args.accounts), prefix, device).run())
+    device, network = detect_network()
+    log.info("IPv6 range %s on %s", network, device)
+    asyncio.run(Egress(Path(args.accounts), network, device).run())
 
 
 if __name__ == "__main__":

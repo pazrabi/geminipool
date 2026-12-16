@@ -16,8 +16,8 @@ if ! [[ "$ID" =~ ^[a-z][a-z0-9_-]{0,15}$ ]]; then
   exit 2
 fi
 
-URL="${PUBLIC_URL:-https://193-41-86-92.sslip.io}"
-HOST="${POOL_SSH_HOST:-root@193.41.86.92}"
+URL="${PUBLIC_URL:-https://pool.molokohub.site}"
+HOST="${POOL_SSH_HOST:?Set POOL_SSH_HOST}"
 KEY="${POOL_SSH_KEY:-$HOME/.ssh/aeza_pool}"
 TOKEN_FILE="${POOL_TOKEN_FILE:-$HOME/projects/.gemini-pool-mcp-token}"
 WAIT_S="${LOGIN_WAIT:-90}"

@@ -36,14 +36,15 @@ async def main() -> None:
     housekeeping.strip_all(data / "worktrees")
     pool = Pool(
         data_dir=data,
-        runner=executor.agy_runner,
+        runner=executor.account_runner,
         accounts=load_accounts(data),
         push_token=os.environ.get("GIT_PUSH_TOKEN") or None,
-        quota_checker=executor.agy_quota,
+        quota_checker=executor.account_quota,
         require_login=True,
         egress=os.environ.get("POOL_EGRESS") == "1",
         max_concurrent=int(os.environ.get("POOL_MAX_CONCURRENT", "0")),
-        models_lister=executor.agy_models,
+        models_lister=executor.account_models,
+        reviewers_take_scratch=os.environ.get("POOL_REVIEWERS_TAKE_SCRATCH") == "1",
     )
     given = agent_mcp.sync_all(data, pool.profiles)
     logging.getLogger("main").info("MCP servers for agents: %s", {k: v for k, v in given.items() if v} or "none")

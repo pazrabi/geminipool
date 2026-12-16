@@ -4,7 +4,7 @@
 # (never as a command-line argument) and written into /etc/gemini-pool.env. It is never printed.
 set -euo pipefail
 
-HOST="${POOL_SSH_HOST:-root@193.41.86.92}"
+HOST="${POOL_SSH_HOST:?Set POOL_SSH_HOST}"
 KEY="${POOL_SSH_KEY:-$HOME/.ssh/aeza_pool}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SSH=(ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes)

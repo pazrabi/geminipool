@@ -112,6 +112,31 @@ class PipelineApiTests(unittest.TestCase):
         self.assertEqual(guide["gemini-3.8-flash-low"]["stats"]["tasks"], 1)
         self.assertEqual(guide["gemini-3.1-pro-high"]["effort"], "high")
 
+    def test_per_account_refresh_and_mcp_pipeline_use_distinct_catalogs(self):
+        self.pool.add_account("acc2", "developer")
+        catalogs = {"acc1": "gemini-flash\tFlash", "acc2": "gemini-4-argon-high\tArgon",
+                    "rev1": "claude-opus-4-6-thinking\tOpus"}
+        self.pool.models_lister = lambda env: (True, catalogs[Path(env["HOME"]).name])
+        argon, opus = "gemini-4-argon-high", "claude-opus-4-6-thinking"
+        _, data = self.http("GET", "/api/accounts/acc2/models")
+        self.assertEqual(data["models"], {argon: "Argon"})
+        self.assertEqual(self.http("POST", "/api/accounts/acc1/model", {"model": argon})[0], 400)
+        self.assertEqual(self.http("POST", "/api/accounts/acc2/model", {"model": argon})[0], 200)
+        guide = {m["id"]: m for m in self.tool("list_models")}
+        self.assertEqual(guide[argon]["accounts"], [{"id": "acc2", "role": "developer"}])
+        self.assertEqual(guide[opus]["accounts"], [{"id": "rev1", "role": "reviewer"}])
+        self.assertIn("reviewer", self.submit(review_model=argon)["error"])
+        self.agent.script = [writes("src/x.py", "new\n"), approve()]
+        tid = self.submit(model=argon, review_model=opus)["task_id"]
+        self.run_pool()
+        self.assertEqual([Path(c["env"]["HOME"]).name for c in self.agent.calls], ["acc2", "rev1"])
+        self.assertEqual([c["model"] for c in self.agent.calls], [argon, opus])
+        self.assertEqual(self.tool("task_status", task_id=tid)["status"], "done")
+        catalogs["acc2"] = "claude-sonnet-4-6\tSonnet"
+        _, data = self.http("GET", "/api/accounts/acc2/models?refresh=1")
+        self.assertEqual(data["models"], {"claude-sonnet-4-6": "Sonnet"})
+        self.assertNotIn(argon, {m["id"] for m in self.tool("list_models")})
+
     def test_dashboard_payload_shows_pipelines_and_counts_each_one_once(self):
         self.agent.script = [writes("src/x.py", "v1\n"), approve()]
         tid = self.submit()["task_id"]
@@ -126,6 +151,27 @@ class PipelineApiTests(unittest.TestCase):
         self.assertEqual(root["status"], "done")  # the pipeline's first task stands for the whole pipeline
         stages = sorted(t["stage"] for t in data["tasks"])
         self.assertEqual(stages, ["develop", "review"])
+        self.assertEqual([t["id"] for t in data["recent_done"]], [tid])
+        self.assertEqual(data["recent_done"][0]["updated_at"], pipe["updated_at"])
+
+    def test_overview_keeps_old_active_work_and_shows_four_recent_successes(self):
+        pipeline = self.submit()["task_id"]
+        standalone = self.submit(review=False)["task_id"]
+        conn = self.pool._db()
+        try:
+            conn.execute("UPDATE tasks SET created_at = 1")
+            conn.executemany(
+                "INSERT INTO tasks (id, role, goal, repo, base_branch, allowed_files, status, created_at, updated_at)"
+                " VALUES (?, 'developer', 'history', 'scratch', 'main', '[]', ?, ?, ?)",
+                [(f"{i:012x}", "done" if i <= 5 else "failed", i + 2, 100 - i if i <= 5 else 200 + i)
+                 for i in range(1, 66)],
+            )
+        finally:
+            conn.close()
+        _, data = self.http("GET", "/api/overview")
+        self.assertIn(pipeline, [p["id"] for p in data["pipelines"] if p["status"] == "active"])
+        self.assertEqual([t["id"] for t in data["active_standalone"]], [standalone])
+        self.assertEqual([t["id"] for t in data["recent_done"]], [f"{i:012x}" for i in range(1, 5)])
 
     def test_cancel_over_http_and_mcp(self):
         a = self.submit(review=False)["task_id"]

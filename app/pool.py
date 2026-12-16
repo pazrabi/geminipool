@@ -24,6 +24,8 @@ from pool_pipelines import PipelinesMixin
 from pool_reports import ReportsMixin
 from pool_rules import (
     AUTH_RE,
+    CODEX_DEFAULT_MODEL,
+    CODEX_MODEL_PREFIX,
     MAX_ATTEMPTS,
     MAX_QUOTA_PAUSE_S,
     MAX_ROUNDS_DEFAULT,
@@ -39,10 +41,13 @@ from pool_rules import (
     TASK_TIMEOUT_S,
     TEST_TIMEOUT_S,
     build_prompt,
+    account_roles,
+    available_quota_groups,
     extract_summary,
     model_hint,
     patterns_overlap,
     quota_pause_seconds,
+    quota_group,
 )  # noqa: F401  (some are re-exported for server and tests)
 
 log = logging.getLogger("pool")
@@ -60,7 +65,10 @@ class Pool(AccountsMixin, PipelinesMixin, ReportsMixin):
         require_login: bool = False,
         max_concurrent: int = 0,
         egress: bool = False,
+        reviewers_take_scratch: bool = False,
     ):
+        # reviewers_take_scratch: a free reviewer account may run a scratch developer task while no review waits.
+        self.reviewers_take_scratch = reviewers_take_scratch
         # egress: give each new agent its own local proxy port, which the egress service maps to its own IPv6 address.
         self.egress = egress
         # require_login: an account without an agy login is not given tasks (it would only fail them).
@@ -71,7 +79,8 @@ class Pool(AccountsMixin, PipelinesMixin, ReportsMixin):
         self.allow_local_repos = allow_local_repos
         self.quota_checker = quota_checker
         self.models_lister = models_lister
-        self._models_cache: tuple[float, dict[str, str]] | None = None
+        self._models_cache: dict[str, tuple[float, dict[str, str], str | None]] = {}
+        self._model_locks: dict[str, threading.Lock] = {}
         # Maintenance mode: no new task is started while it is on. It lives in memory only, so the restart
         # that a deploy causes switches it off again by itself and the queue never stays stuck.
         self.draining = False
@@ -148,9 +157,32 @@ class Pool(AccountsMixin, PipelinesMixin, ReportsMixin):
         existing = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
         for column in ("model TEXT", "started_at REAL", "pipeline_id TEXT", "stage TEXT",
                        "round INTEGER NOT NULL DEFAULT 1", "base_ref TEXT", "parent_id TEXT", "uploads TEXT",
-                       "save_to TEXT", "origin TEXT"):
+                       "save_to TEXT", "origin TEXT", "run_model TEXT"):
             if column.split()[0] not in existing:
                 conn.execute(f"ALTER TABLE tasks ADD COLUMN {column}")
+        # Move a legacy account-wide pause only if its recorded error identifies an explicit model.
+        conn.execute("BEGIN IMMEDIATE")
+        for row in conn.execute(
+            "SELECT a.id, a.paused_until, a.last_error, e.message, e.ts, t.model, q.checked_at, q.ok, q.output"
+            " FROM accounts a"
+            " JOIN events e ON e.id = (SELECT MAX(id) FROM events WHERE account_id = a.id AND kind = 'quota limit')"
+            " JOIN tasks t ON t.id = e.task_id LEFT JOIN quota q ON q.account_id = a.id"
+            " WHERE a.state = 'quota' AND a.paused_until > ?",
+            (time.time(),),
+        ).fetchall():
+            group = quota_group(row["model"])
+            message = row["message"] or ""
+            matches_error = row["last_error"] and message.endswith(row["last_error"].strip())
+            matches_reset = abs(row["paused_until"] - row["ts"] - quota_pause_seconds(message)) < 5
+            if group and (matches_error or matches_reset):
+                recovered = (row["ok"] and row["checked_at"] > row["ts"]
+                             and group in available_quota_groups(row["output"] or ""))
+                if not recovered:
+                    conn.execute("INSERT OR IGNORE INTO quota_pauses VALUES (?, ?, ?)",
+                                 (row["id"], group, row["paused_until"]))
+                conn.execute("UPDATE accounts SET state = 'ok', paused_until = NULL, last_error = NULL WHERE id = ?",
+                             (row["id"],))
+        conn.execute("COMMIT")
         conn.close()
 
     def _sync_accounts(self) -> None:
@@ -207,6 +239,12 @@ class Pool(AccountsMixin, PipelinesMixin, ReportsMixin):
             raise ValueError("unknown account")
         if self.quota_checker is None:
             raise ValueError("quota check is not available")
+        conn = self._db()
+        try:
+            pauses = conn.execute("SELECT quota_group, paused_until FROM quota_pauses WHERE account_id = ?",
+                                  (account_id,)).fetchall()
+        finally:
+            conn.close()
         ok, text = self.quota_checker(self._agent_env(account_id))
         checked_at = time.time()
         self._exec(
@@ -219,8 +257,14 @@ class Pool(AccountsMixin, PipelinesMixin, ReportsMixin):
             self._event("quota_check_failed", account_id, None, text)
             if AUTH_RE.search(text):  # no login, or Google refuses the account: it must not be given tasks
                 self._pause(account_id, "auth_error", None, text)
-        elif self.accounts_state(account_id) == "auth_error":
-            self._mark_ok(account_id)
+        else:
+            if self.accounts_state(account_id) == "auth_error":
+                self._mark_ok(account_id)
+            available = available_quota_groups(text)
+            for pause in pauses:
+                if pause["quota_group"] in available:
+                    self._exec("DELETE FROM quota_pauses WHERE account_id = ? AND quota_group = ? AND paused_until = ?",
+                               (account_id, pause["quota_group"], pause["paused_until"]))
         return {"account_id": account_id, "checked_at": checked_at, "ok": ok, "text": text}
 
     def accounts_state(self, account_id: str) -> str | None:
@@ -325,7 +369,7 @@ class Pool(AccountsMixin, PipelinesMixin, ReportsMixin):
             raise ValueError("allowed_files must be a non-empty list of glob patterns")
         model = (model or "").strip() or None
         if model:
-            self._check_model(model)
+            self._check_model(model, role, scratch=scratch)
         review_model = (review_model or "").strip() or None
         if review:
             if role == "reviewer":
@@ -333,7 +377,7 @@ class Pool(AccountsMixin, PipelinesMixin, ReportsMixin):
             if isinstance(max_rounds, bool) or not isinstance(max_rounds, int) or not 1 <= max_rounds <= 5:
                 raise ValueError("max_rounds must be a whole number from 1 to 5")
             if review_model:
-                self._check_model(review_model)
+                self._check_model(review_model, "reviewer")
         warnings = [] if scratch else self._overlap_warnings(repo, allowed_files)
         if review and not self._has_usable_reviewer():
             warnings.append("no reviewer agent is available yet: the review will wait in the queue")
@@ -364,7 +408,7 @@ class Pool(AccountsMixin, PipelinesMixin, ReportsMixin):
 
     def _has_usable_reviewer(self) -> bool:
         for acc in self.list_accounts():
-            if acc["role"] == "reviewer" and acc["enabled"] and acc["state"] != "auth_error" and (
+            if "reviewer" in account_roles(acc["role"]) and acc["enabled"] and acc["state"] != "auth_error" and (
                 not self.require_login or acc["logged_in"]
             ):
                 return True
@@ -412,7 +456,27 @@ class Pool(AccountsMixin, PipelinesMixin, ReportsMixin):
             return None
         conn = self._db()
         try:
+            # Discover model access outside the SQLite write transaction. agy can take seconds.
+            supported = None
+            if self.models_lister is not None:
+                supported = {}
+                now = time.time()
+                if conn.execute("SELECT 1 FROM tasks WHERE status = 'queued'"
+                                " AND not_before <= ? LIMIT 1", (now,)).fetchone():
+                    candidates = conn.execute(
+                        "SELECT a.id FROM accounts a WHERE a.enabled = 1 AND a.state != 'auth_error'"
+                        " AND a.busy_task IS NULL AND (a.paused_until IS NULL OR a.paused_until <= ?)"
+                        " AND (EXISTS (SELECT 1 FROM tasks WHERE status = 'queued' AND not_before <= ? AND model IS NOT NULL)"
+                        " OR EXISTS (SELECT 1 FROM quota_pauses q WHERE q.account_id = a.id AND q.paused_until > ?))",
+                        (now, now, now),
+                    ).fetchall()
+                    for acc in candidates:
+                        if acc["id"] in usable:
+                            supported[acc["id"]], _ = self._account_models(acc["id"])
             conn.execute("BEGIN IMMEDIATE")
+            if self.draining:
+                conn.execute("COMMIT")
+                return None
             t = time.time()
             if self.max_concurrent:
                 busy = conn.execute("SELECT COUNT(*) FROM accounts WHERE busy_task IS NOT NULL").fetchone()[0]
@@ -420,30 +484,75 @@ class Pool(AccountsMixin, PipelinesMixin, ReportsMixin):
                     conn.execute("COMMIT")
                     return None
             tasks = conn.execute(
-                "SELECT id, role FROM tasks WHERE status = 'queued' AND not_before <= ? ORDER BY created_at",
+                "SELECT id, role, repo, model FROM tasks WHERE status = 'queued' AND not_before <= ?"
+                " ORDER BY (role = 'reviewer') DESC, created_at",
                 (t,),
             ).fetchall()
             marks = ",".join("?" * len(usable))
-            for task in tasks:
-                acc = conn.execute(
-                    "SELECT id FROM accounts WHERE enabled = 1 AND role = ? AND busy_task IS NULL"
+
+            pauses: dict[str, set[str]] = {}
+            for row in conn.execute("SELECT account_id, quota_group FROM quota_pauses WHERE paused_until > ?", (t,)):
+                pauses.setdefault(row["account_id"], set()).add(row["quota_group"])
+
+            def free_account(role: str, requested: str | None, *, dedicated: bool = False
+                             ) -> tuple[str, str | None] | None:
+                candidates = conn.execute(
+                    "SELECT id, role FROM accounts WHERE enabled = 1 AND busy_task IS NULL"
                     f" AND id IN ({marks})"
                     " AND state != 'auth_error' AND (paused_until IS NULL OR paused_until <= ?)"
-                    " ORDER BY last_used LIMIT 1",
-                    (task["role"], *usable, t),
-                ).fetchone()
+                    " ORDER BY (role = 'both'), last_used",
+                    (*usable, t),
+                )
+                for acc in candidates:
+                    if role not in account_roles(acc["role"]) or (dedicated and acc["role"] != role):
+                        continue
+                    aid = acc["id"]
+                    codex = self.is_codex(aid)
+                    if requested and codex != requested.startswith(CODEX_MODEL_PREFIX):
+                        continue
+                    catalog = supported.get(aid, {}) if supported is not None else {}
+                    if requested and supported is not None and requested not in catalog:
+                        continue
+                    model = requested or self._model_for(aid)
+                    if codex and model in (None, CODEX_DEFAULT_MODEL):
+                        model = self._model_for(aid) or CODEX_DEFAULT_MODEL
+                    blocked = pauses.get(aid)
+                    if blocked:
+                        if model:
+                            group = quota_group(model)
+                            if group is None or group in blocked:
+                                continue
+                        else:
+                            model = next((m for m in catalog if quota_group(m) in {"gemini", "claude_gpt"} - blocked), None)
+                            if model is None:
+                                continue
+                    return aid, model
+                return None
+
+            # Reviews come first for reviewer accounts: one waiting (even one held back by a retry delay)
+            # keeps them off scratch work.
+            review_waiting = conn.execute(
+                "SELECT 1 FROM tasks WHERE status = 'queued' AND role = 'reviewer' LIMIT 1"
+            ).fetchone() is not None
+            for task in tasks:
+                acc = free_account(task["role"], task["model"])
+                if (acc is None and self.reviewers_take_scratch and not review_waiting
+                        and task["role"] == "developer" and task["repo"] == SCRATCH):
+                    # The task keeps its developer role, so the agent gets the developer prompt, not review rules.
+                    acc = free_account("reviewer", task["model"], dedicated=True)
                 if acc is None:
                     continue
+                aid, model = acc
                 conn.execute(
-                    "UPDATE accounts SET busy_task = ?, last_used = ? WHERE id = ?", (task["id"], t, acc["id"])
+                    "UPDATE accounts SET busy_task = ?, last_used = ? WHERE id = ?", (task["id"], t, aid)
                 )
                 conn.execute(
                     "UPDATE tasks SET status = 'running', account_id = ?, attempts = attempts + 1, updated_at = ?,"
-                    " started_at = ? WHERE id = ?",
-                    (acc["id"], t, t, task["id"]),
+                    " started_at = ?, run_model = ? WHERE id = ?",
+                    (aid, t, t, model, task["id"]),
                 )
                 conn.execute("COMMIT")
-                return task["id"], acc["id"]
+                return task["id"], aid
             conn.execute("COMMIT")
             return None
         finally:
@@ -510,7 +619,7 @@ class Pool(AccountsMixin, PipelinesMixin, ReportsMixin):
         note = "(result recovered after an internal pool error; the agent's own answer was not saved)"
         try:
             await self._finish_success(
-                task, account_id, note, wt, f"pool/{task['id']}", task["model"] or self._model_for(account_id)
+                task, account_id, note, wt, f"pool/{task['id']}", task.get("run_model") or task["model"]
             )
         except Exception as exc:
             log.exception("recovery of task %s failed", task["id"])
@@ -533,7 +642,7 @@ class Pool(AccountsMixin, PipelinesMixin, ReportsMixin):
     # ---- execution -----------------------------------------------------
 
     def _agent_env(self, account_id: str) -> dict[str, str]:
-        """Environment for agy. HOME is the account's profile (that is where its Google login lives).
+        """Environment for the CLI. HOME is the account's profile, where its login lives.
         Deliberately excludes GIT_PUSH_TOKEN."""
         home = self.profiles / account_id
         home.mkdir(parents=True, exist_ok=True)
@@ -547,6 +656,8 @@ class Pool(AccountsMixin, PipelinesMixin, ReportsMixin):
         proxy = self.accounts_cfg.get(account_id, {}).get("proxy")
         if proxy:
             env["HTTPS_PROXY"] = proxy
+        if self.is_codex(account_id):
+            env["CODEX_HOME"] = str(home / ".codex")
         return env
 
     def _test_env(self) -> dict[str, str]:
@@ -588,13 +699,16 @@ class Pool(AccountsMixin, PipelinesMixin, ReportsMixin):
             shutil.rmtree(outbox, ignore_errors=True)
             outbox.mkdir(parents=True)
 
-        model = task["model"] or self._model_for(account_id)  # the task's own model beats the account's
+        model = task["run_model"]
         materials = await asyncio.to_thread(self.uploads.prompt_block, task["uploads"])
         await asyncio.to_thread(self.uploads.touch, task["uploads"])
+        env = self._agent_env(account_id)
+        if self.is_codex(account_id) and task["role"] != "reviewer" and outbox is not None:
+            env["POOL_CODEX_WRITABLE"] = str(outbox)
         res = await self.runner(
             prompt=build_prompt(task, materials, str(outbox) if outbox else ""),
             workdir=wt,
-            env=self._agent_env(account_id),
+            env=env,
             timeout=TASK_TIMEOUT_S,
             model=model,
         )
@@ -604,7 +718,14 @@ class Pool(AccountsMixin, PipelinesMixin, ReportsMixin):
             return self._retry_or_fail(task, account_id, "timeout", output)
         if res.returncode != 0:
             if QUOTA_RE.search(output):
-                self._pause(account_id, "quota", time.time() + quota_pause_seconds(output), output)
+                until = time.time() + quota_pause_seconds(output)
+                group = quota_group(model)
+                if group:
+                    self._exec("INSERT INTO quota_pauses VALUES (?, ?, ?)"
+                               " ON CONFLICT(account_id, quota_group) DO UPDATE SET paused_until = excluded.paused_until",
+                               (account_id, group, until))
+                else:
+                    self._pause(account_id, "quota", until, output)
                 return self._retry_or_fail(task, account_id, "quota limit", output, delay=0)
             if AUTH_RE.search(output):
                 self._pause(account_id, "auth_error", None, output)

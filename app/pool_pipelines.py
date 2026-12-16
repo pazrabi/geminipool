@@ -189,8 +189,9 @@ class PipelinesMixin:
             report = t["report"] or {}
             steps.append({
                 "task_id": t["id"], "stage": t["stage"], "round": t["round"], "status": t["status"],
-                "account_id": t["account_id"], "model": report.get("model") or t["model"],
+                "account_id": t["account_id"], "model": report.get("model") or t["model"] or t.get("run_model"),
                 "started_at": t["started_at"], "updated_at": t["updated_at"], "created_at": t["created_at"],
+                "waiting_for_quota": t["status"] == "queued" and report.get("last_error") == "quota limit",
                 "verdict": parse_verdict(report.get("summary", "")) if t["stage"] == "review" else None,
             })
         return {
@@ -200,10 +201,16 @@ class PipelinesMixin:
             "created_at": pipe["created_at"], "updated_at": pipe["updated_at"],
         }
 
-    def list_pipelines(self, limit: int = 12) -> list[dict[str, Any]]:
+    def list_pipelines(self, limit: int = 12, *, include_active: bool = False) -> list[dict[str, Any]]:
         conn = self._db()
         try:
-            ids = [r["id"] for r in conn.execute("SELECT id FROM pipelines ORDER BY created_at DESC LIMIT ?", (limit,))]
+            if include_active:
+                sql = ("SELECT id FROM pipelines WHERE status = 'active' UNION ALL "
+                       "SELECT id FROM (SELECT id FROM pipelines WHERE status != 'active'"
+                       " ORDER BY updated_at DESC LIMIT ?)")
+            else:
+                sql = "SELECT id FROM pipelines ORDER BY created_at DESC LIMIT ?"
+            ids = [r["id"] for r in conn.execute(sql, (limit,))]
         finally:
             conn.close()
         return [self.pipeline_view(p) for p in (self.get_pipeline(i) for i in ids) if p]
