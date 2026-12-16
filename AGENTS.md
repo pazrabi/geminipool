@@ -1,13 +1,15 @@
 # geminipool
 
-## T3 Code — автономная разработка (VPS Болгария ↔ MacBook)
+## T3 Code — режимы работы и деплой
 
-Для задач T3 в проекте `geminipool` (`pazrabi/geminipool`) действует нативный автономный конвейер T3 Code (Linked Environments + durable workflow `review-and-release`, без LaunchAgent, cron и SSH-поллинга). Один исполнитель на задачу. Ветки Gemini Pool `pool/*` сохраняют свой отдельный процесс.
-
-- **VPS Болгария (разработка, `/home/t3code/projects/geminipool-review`):** Codex, Antigravity, OpenCode и другие провайдеры. В каталоге с `./start-task` запускай `./start-task <slug>` и переходи в выданную папку; иначе — `scripts/agent-flow.sh start <slug>` или `~/.local/bin/agent-flow start <slug>` в чистой копии от `origin/main`. При доработке оставайся в текущей `auto/<slug>`.
-- Перед завершением проверь `git status`, `git diff` и новые файлы (убери секреты, базы, логи, мусор). Зафиксируй и отправь ветку командой `scripts/agent-flow.sh finish "что изменено"` (или `~/.local/bin/agent-flow finish "..."`).
-- Сразу после пуша запусти нативный T3 workflow `review-and-release` через `t3_workflow` (`action: "start"`) или `t3 workflow start review-and-release --key "geminipool-<slug>-<short-sha>" --input '<JSON>'`, передав `repo: "geminipool"`, `branch`, `sha`, `originalTask`, `acceptanceCriteria`, `changesSummary`, `checksSummary`, `knownLimitations`, `vpsThreadId` и опционально `reviewerProvider` (`"codex"` по умолчанию или `"opencode"`).
-- Если MacBook выключен, workflow `review-and-release` сам ждёт его выхода в онлайн внутри T3 Code. При возврате замечаний от MacBook в этот же тред исправь их в той же ветке `auto/<slug>`, выполни `finish` и верни новый SHA через `t3_submit_output` (до 5 циклов, новый workflow не запускай). VPS-агент не мержит PR и не деплоит напрямую.
-- **MacBook (AI-ревью, тесты, сборка, релиз, `/Users/moloko/Projects/gemini-pool`, прод: VPS Болгария (104.152.48.201, https://pool.molokohub.site)):** Codex по умолчанию (или OpenCode). Всегда работай в изолированном временном клоне (не трогай локальные незакоммиченные файлы пользователя). Проверь SHA и `git diff origin/main...HEAD`, проведи AI-ревью. При замечаниях верни `changes_requested` через `t3_submit_output`. При успехе запусти `FLOW_REPO=geminipool FLOW_SHA=<SHA> python3 ~/.local/share/agent-flow/agent-release.py release auto/<slug>` (тесты, автомерж PR, деплой на прод, удаление ветки — разрешено владельцем для `auto/*` без ручного подтверждения), проверь работоспособность после выкладки и верни отчёт через `t3_submit_output`.
+- **По умолчанию — свободный режим:** начинай и заканчивай задачу на текущей машине по смыслу запроса. Вопросы, анализ, диагностику, правки и проверки выполняй на месте без принудительного запуска конвейера и без `agent-flow finish`.
+- **Сохранность правок:** на MacBook при работе с кодом используй изолированную копию, исходные рабочие папки пользователя в `~/Projects` / `~/projects` не меняй.
+- **Прямой деплой с VPS (продакшен: VPS Болгария (`104.152.48.201`, `https://pool.molokohub.site`)):** при прямой просьбе пользователя выложить изменения с VPS без участия MacBook используй `~/.local/bin/t3-deploy`:
+  1. вызови `~/.local/bin/t3-deploy --help`;
+  2. проверь план, целевой путь и точный SHA через `~/.local/bin/t3-deploy check geminipool [main|auto/<slug>|t3/<slug>] [sha]`;
+  3. при отсутствии расхождений примени `~/.local/bin/t3-deploy apply geminipool <ref> <exact-40-char-sha>` и проверь работоспособность сервиса.
+  Слово «деплой» само по себе не включает полный конвейер; зависимости, конфиги сервисов и GitHub PR обновляются отдельно.
+- **Полный конвейер (`review-and-release`):** запускается **только по прямой просьбе пользователя** («по конвейеру», «через приёмку на Mac с релизом»). В этом режиме следуй `~/.t3/protocols/review-and-release.md` (ветка `auto/<slug>`, `scripts/agent-flow.sh finish`, нативный workflow `review-and-release` с приёмкой на MacBook и автомержем PR). Входящие шаги уже запущенного `review-and-release` выполняй по заданию workflow без повторного запуска.
+- Ветки Gemini Pool `pool/*` сохраняют свой отдельный процесс.
 
 Соблюдай инструкции CLAUDE.md и документацию проекта при наличии. Для релиза через T3 применяй описанный выше порядок.
